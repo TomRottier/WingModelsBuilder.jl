@@ -1,12 +1,13 @@
 module WingModelsBuilder
 
-using GLMakie
+using WGLMakie
+using Bonito
 using WingModels
 using DelimitedFiles: readdlm
 
-export main
+export app, main
 
-set_theme!(theme_latexfonts(); fontsize=14)
+set_theme!(theme_latexfonts(); fontsize = 14)
 
 const AEROFOIL_OPTIONS = Dict(
     "NACA 4 series" => (:naca, NACA4),
@@ -16,14 +17,7 @@ const AEROFOIL_OPTIONS = Dict(
     "Teal" => (:teal, LiuAerofoil),
     "Empirical" => (:empirical, EmpiricalAerofoil),
 )
-const AEROFOIL_PARAMETERS = Dict(
-    :naca => collect(string.(fieldnames(NACA4))),
-    :plate => collect(string.(fieldnames(RectangularAerofoil))),
-    :seagull => [],
-    :merganser => [],
-    :teal => [],
-    :empirical => ["file", "λ"],
-)
+
 const AVIAN_AEROFOIL_PARAMETERS = Dict(
     :seagull => [3.8735, -0.807, 0.771, -15.246, 26.482, -18.975, 4.6232, 0.14, 1.333, 0.1, 3.546],
     :merganser => [3.9385, 0.7466, 1.84, -23.1743, 58.3057, -64.3674, 25.7629, 0.14, 1.333, 0.05, 4.0],
@@ -42,18 +36,7 @@ const PLANFORM_OPTIONS = Dict(
     "Merganser_2p" => (:merganser2p, LiuPlanform),
     "Teal_2p" => (:teal2p, LiuPlanform),
 )
-const PLANFORM_PARAMETERS = Dict(
-    :rect => collect(string.(fieldnames(RectangularPlanform))),
-    :trap => collect(string.(fieldnames(TrapezoidalPlanform))),
-    :elliptical => collect(string.(fieldnames(EllipticalPlanform))),
-    :seagull => [],
-    :merganser => [],
-    :teal => [],
-    :seagull2p => [],
-    :merganser2p => [],
-    :teal2p => [],
-    :empirical => ["file", "λ"],
-)
+
 const AVIAN_PLANFORM_PARAMETERS = Dict(
     :seagull2p => [0.423, 0.485, 26.08, -209.92, 637.21, -945.068, 695.03, 0.388],
     :merganser2p => [0.383, 0.465, 39.1, -323.8, 978.7, -1417.0, 1001.0, 0.423],
@@ -63,289 +46,264 @@ const AVIAN_PLANFORM_PARAMETERS = Dict(
     :teal => ["data/teal.csv", 1.0],
 )
 
-function populate_controls!(gl, key, params, params_dict)
-    foreach(delete!, contents(gl))
+function build_model(T, params)
+    any(isnothing, params) && return nothing
+    if T <: Union{EmpiricalAerofoil, EmpiricalPlanform}
+        file, λ = params[1], params[2]
+        isfile(file) || return nothing
+        return T(readdlm(file, ','), λ)
+    end
+    return T(params...)
+end
+
+function empirical_points(obj::Union{EmpiricalAerofoil, EmpiricalPlanform})
+    x = @view obj.data[:, 1]
+    y1 = @view obj.data[:, 2]
+    y2 = @view obj.data[:, 3]
+    return vcat(Point2f.(x, y1), Point2f.(x, y2))
+end
+empirical_points(::Any) = Point2f[]
+
+function create_controls!(obj, name, options, presets)
+    key, T = options[name]
+
+    if haskey(presets, key)
+        obj[] = build_model(T, presets[key])
+        return DOM.div()
+    end
+
+    obj[] = nothing
 
     if key == :empirical
-        Label(gl[1, :], "Data file"; tellwidth=false)
-        tb = Textbox(gl[2, :]; tellwidth=false, validator=isfile)
-        sl = SliderGrid(gl[3, :], (label="", range=0:0.01:1.0, startvalue=1.0), tellwidth=false)
-
-        on(tb.stored_string; priority=1) do file
-            @debug "updated file" file
-            params[][1] = file
-            params[][2] = sl.sliders[1].value[]
-            notify(params)
+        tb = Bonito.TextField("")
+        sl = Bonito.Slider(0.0:0.01:1.0; value = 1.0)
+        onany(tb.value, sl.value) do file, λ
+            obj[] = build_model(T, (strip(file), λ))
         end
-
-        on(sl.sliders[1].value) do λ
-            @debug "updated parameter" λ
-            params[][2] = λ
-            notify(params)
-        end
-        return nothing
+        return Bonito.Col(
+            DOM.span("Data file"),
+            tb,
+            Bonito.Row(DOM.span("λ:"), sl, DOM.span(sl.value)),
+        )
     end
 
-    # parametric or preset
-    params2 = params_dict[key]
-    for (i, name) in enumerate(params2)
-        Label(gl[i, 1], name)
-        tb = Textbox(gl[i, 2]; placeholder=name, validator=Float64, tellwidth=false)
-        on(tb.stored_string; priority=1) do s
-            v = tryparse(Float64, s)
-            params[][i] = v
-            @debug "updated parameter[$i] " params[][i]
-            notify(params)
-        end
+    param_names = string.(fieldnames(T))
+    fields = [Bonito.TextField("") for _ in param_names]
+    onany(getfield.(fields, :value)...) do strs...
+        vals = tryparse.(Float64, strs)
+        obj[] = build_model(T, vals)
     end
-    return nothing
+
+    rows = [Bonito.Grid(DOM.span(p), f; columns = "auto 1fr") for (p, f) in zip(param_names, fields)]
+    return Bonito.Col(rows...)
 end
 
-function handle_selection!(name, options, param_dict, preset_dict, obj, type, params, controls_gl)
-    (key, T) = options[name]
-    obj.val = nothing
-    type.val = T
-    params.val = fill(nothing, length(param_dict[key]))
-    @debug "reset object" obj.val
-    @debug "updated type" type.val
-    @debug "reset parameters" params.val
+function setup_selector(title, options, presets, default_name, obj)
+    names = collect(keys(options))
+    idx = something(findfirst(==(default_name), names), 1)
+    menu = Bonito.Dropdown(names; index = idx)
 
-    if haskey(preset_dict, key)
-        params.val = preset_dict[key]
-        foreach(notify, [type, params, obj])
+    controls = map(menu.value) do name
+        create_controls!(obj, name, options, presets)
     end
 
-    populate_controls!(controls_gl, key, params, param_dict)
+    return Bonito.Card(Bonito.Col(DOM.h4(title), menu, controls))
 end
 
-function change_parameters!(obj, type, params)
-    @debug "parameters changed: " params
-    if any(isnothing, params)
-        @debug "not all parameters entered, not creating object"
-        return nothing
-    end
+function setup_properties(planform_obj)
+    c₀ = @lift isnothing($planform_obj) ? "-" : string(round(chord(0.0, $planform_obj); digits = 4))
+    c̄ = @lift isnothing($planform_obj) ? "-" : string(round(mean_chord($planform_obj); digits = 4))
+    S = @lift isnothing($planform_obj) ? "-" : string(round(area($planform_obj); digits = 4))
 
-    if type[] <: Union{WingModels.EmpiricalAerofoil,WingModels.EmpiricalPlanform}
-        !isfile(params[1]) && return nothing
-        data = readdlm(params[1], ',')
-        obj[] = type[](data, params[2])
-    else
-        obj[] = type[](params...)
-    end
-    @debug "updated object " obj[]
-    return nothing
+    return Bonito.Card(
+        Bonito.Grid(
+            DOM.span("Root chord [span⁻¹]:"), DOM.span(c₀),
+            DOM.span("Mean chord [span⁻¹]:"), DOM.span(c̄),
+            DOM.span("Planform area [span⁻²]:"), DOM.span(S);
+            columns = "auto 1fr",
+        )
+    )
 end
 
+function setup_export(aerofoil_obj, planform_obj, spanwise_val)
+    btn_wing = Bonito.Button("export")
+    btn_aerofoil = Bonito.Button("export aerofoil")
+    btn_planform = Bonito.Button("export planform")
 
-function setup_properties(gl, aerofoil_obj, planform_obj)
-    l1 = Label(gl[1, 1], L"Root chord [span$^{-1}$]: "; tellwidth=false, tellheight=false)
-    l2 = Label(gl[2, 1], L"Mean chord [span$^{-1}$]: "; tellwidth=false, tellheight=false)
-    l3 = Label(gl[3, 1], L"Planform area [span$^{-2}$]: "; tellwidth=false, tellheight=false)
+    tb_fn = Bonito.TextField("")
+    tb_nc = Bonito.TextField("")
+    tb_ns = Bonito.TextField("")
 
-    c₀ = @lift begin
-        !isnothing($planform_obj) ? string(chord(0.0, $planform_obj)) : ""
-    end
-    c̄ = @lift begin
-        !isnothing($planform_obj) ? string(mean_chord($planform_obj)) : ""
-    end
-    S = @lift begin
-        !isnothing($planform_obj) ? string(area($planform_obj)) : ""
-    end
+    on(btn_wing.value) do _
+        fn = strip(tb_fn.value[])
+        nchord = tryparse(Int, tb_nc.value[])
+        nspan = tryparse(Int, tb_ns.value[])
+        ext = splitext(fn)[2]
 
-    l1a = Label(gl[1, 2], c₀; tellwidth=false, tellheight=false)
-    l2a = Label(gl[2, 2], c̄; tellwidth=false, tellheight=false)
-    l3a = Label(gl[3, 2], S; tellwidth=false, tellheight=false)
-
-    return nothing
-end
-
-function setup_export(gl, aerofoil_obj, planform_obj, spanwise_slider_val)
-    # Label(gl[1, 1], "Export"; tellwidth=false)
-    btn1 = Button(gl[1, 1]; label="export", width=Fixed(150))
-    btn2 = Button(gl[1, 2]; label="export aerofoil", width=Fixed(150))
-    btn3 = Button(gl[1, 3]; label="export planform", width=Fixed(150))
-
-    tb_fn = Textbox(gl[2, 1];
-        placeholder="Filename", validator=f -> splitext(f)[2] ∈ (".stl", ".txt"), tellwidth=false)
-    tb_nc = Textbox(gl[2, 2];
-        placeholder="N chord points", validator=Int, tellwidth=false)
-    tb_ns = Textbox(gl[2, 3];
-        placeholder="N span points", validator=Int, tellwidth=false)
-    on(btn1.clicks) do _
-        if (isnothing(tb_nc.stored_string[]) || isnothing(tb_ns.stored_string[]) || isnothing(tb_fn.stored_string[]))
+        if ext ∉ (".stl", ".txt") || isnothing(nchord) || isnothing(nspan)
             @debug "export options not complete"
             return nothing
         end
-        fn = tb_fn.stored_string[]
-        nchord = tryparse(Int, tb_nc.stored_string[])
-        nspan = tryparse(Int, tb_ns.stored_string[])
+        if isnothing(aerofoil_obj[]) || isnothing(planform_obj[])
+            @debug "nothing to export"
+            return nothing
+        end
 
-        ft = splitext(fn)[2]
-        ft ∈ ("stl", "txt") && return
-        export_fcn = ft == ".stl" ? write_stl : write_pts
-
-        (isnothing(aerofoil_obj[]) || isnothing(planform_obj)) && (@debug "nothing to export"; return)
+        export_fcn = ext == ".stl" ? write_stl : write_pts
         w = Wing(aerofoil_obj[], planform_obj[])
         export_fcn(fn, w; nchord, nspan)
         @debug "exported wing object with filename" w fn
     end
 
-    on(btn2.clicks) do _
-        if (isnothing(tb_nc.stored_string[]) || isnothing(tb_fn.stored_string[]))
-            @debug "export options not complete"
+    on(btn_aerofoil.value) do _
+        fn = strip(tb_fn.value[])
+        nchord = tryparse(Int, tb_nc.value[])
+        if isempty(fn) || isnothing(nchord) || isnothing(aerofoil_obj[])
+            @debug "export options not complete or nothing to export"
             return nothing
         end
-        fn = tb_fn.stored_string[]
-        y = spanwise_slider_val
-        nchord = tryparse(Int, tb_nc.stored_string[])
-        isnothing(aerofoil_obj[]) && (@debug "nothing to export"; return)
-        write_pts(fn, aerofoil_obj[], y; n=nchord, delim=(','))
+        write_pts(fn, aerofoil_obj[], spanwise_val[]; n = nchord, delim = ',')
         @debug "exported aerofoil points with filename" aerofoil_obj[] fn
     end
 
-    on(btn3.clicks) do _
-        if (isnothing(tb_ns.stored_string[]) || isnothing(tb_fn.stored_string[]))
-            @debug "export options not complete"
+    on(btn_planform.value) do _
+        fn = strip(tb_fn.value[])
+        nspan = tryparse(Int, tb_ns.value[])
+        if isempty(fn) || isnothing(nspan) || isnothing(planform_obj[])
+            @debug "export options not complete or nothing to export"
             return nothing
         end
-        fn = tb_fn.stored_string[]
-        nspan = tryparse(Int, tb_ns.stored_string[])
-        isnothing(planform_obj[]) && (@debug "nothing to export"; return)
-        write_pts(fn, planform_obj[]; n=nspan, delim=(','))
+        write_pts(fn, planform_obj[]; n = nspan, delim = ',')
         @debug "exported planform points with filename" planform_obj[] fn
-
     end
 
-    return nothing
+    return Bonito.Card(
+        Bonito.Grid(
+            btn_wing, btn_aerofoil, btn_planform,
+            Bonito.Col(DOM.span("Filename (.stl/.txt)"), tb_fn),
+            Bonito.Col(DOM.span("N chord points"), tb_nc),
+            Bonito.Col(DOM.span("N span points"), tb_ns);
+            columns = "1fr 1fr 1fr",
+        )
+    )
 end
 
+function setup_plots(aerofoil_obj, planform_obj, spanwise_val)
+    fig = Figure(size = (520, 600))
 
-function @main(args)
-    f = Figure(size=(1000, 600))
-
-    # top level
-    gl_plots = GridLayout(f[1, 1], 2, 1)
-    gl_controls = GridLayout(f[1, 2], 3, 1)
-
-    # plots
-    gl_2d = GridLayout(gl_plots[2, 1], 1, 2)
-    gl_aerofoil = GridLayout(gl_2d[1, 1], 2, 1)
-    ax_wing = Axis3(gl_plots[1, 1]; aspect=:data)
-    ax_aerofoil = Axis(gl_aerofoil[2, 1];
-        title="aerofoil", autolimitaspect=1, xticklabelspace=10.0, yticklabelspace=10.0)
-    ax_planform = Axis(gl_2d[1, 2];
-        title="planform", autolimitaspect=1, xticklabelspace=10.0, yticklabelspace=10.0, yreversed=true,)
-    spanwise_slider = Slider(gl_aerofoil[1, 1];
-        range=0.0:0.01:1.0, startvalue=0.0, tellwidth=false)
-
-    # inputs top level
-    gl_panels = GridLayout(gl_controls[1, 1], 1, 2)
-    gl_properties = GridLayout(gl_controls[2, 1], 3, 2)
-    gl_export = GridLayout(gl_controls[3, 1], 2, 3)
-
-    # aerofoil inputs
-    gl_aerofoil_panel = GridLayout(gl_panels[1, 1]; tellwidth=true, tellheight=false)
-    aerofoil_menu = Menu(
-        gl_aerofoil_panel[1, 1];
-        options=collect(keys(AEROFOIL_OPTIONS)), default="Flat plate"
+    ax_wing = Axis3(fig[1, 1:2]; aspect = :data)
+    ax_aerofoil = Axis(
+        fig[2, 1];
+        title = "aerofoil",
+        autolimitaspect = 1,
+        xticklabelspace = 10.0,
+        yticklabelspace = 10.0,
     )
-    gl_aerofoil_controls = GridLayout(gl_aerofoil_panel[2, 1]; tellheight=false, tellwidth=true, valign=:top)
-
-    # planform inputs
-    gl_planform_panel = GridLayout(gl_panels[1, 2]; tellwidth=false, tellheight=false)
-    planform_menu = Menu(
-        gl_planform_panel[1, 1];
-        options=collect(keys(PLANFORM_OPTIONS)), default="Rectangular"
+    ax_planform = Axis(
+        fig[2, 2];
+        title = "planform",
+        autolimitaspect = 1,
+        xticklabelspace = 10.0,
+        yticklabelspace = 10.0,
+        yreversed = true,
     )
-    gl_planform_controls = GridLayout(gl_planform_panel[2, 1]; tellheight=false, tellwidth=false, valign=:top)
-
-    # aerofoil
-    aerofoil_obj = Observable{Any}(nothing)
-    aerofoil_type = Observable{Any}(nothing)
-    aerofoil_params = Observable(Vector{Union{Float64,String,Nothing}}())
-    on(aerofoil_menu.selection) do name
-        handle_selection!(name, AEROFOIL_OPTIONS, AEROFOIL_PARAMETERS, AVIAN_AEROFOIL_PARAMETERS, aerofoil_obj, aerofoil_type, aerofoil_params, gl_aerofoil_controls)
-    end
-    on(aerofoil_params) do params
-        change_parameters!(aerofoil_obj, aerofoil_type, params)
-    end
-    notify(aerofoil_menu.selection)
 
     aerofoil_pts = @lift begin
         isnothing($aerofoil_obj) && return Point2{Float64}[]
-        pts = WingModels.aerofoil($(spanwise_slider.value), $aerofoil_obj; n=100)
-        @debug "generated new aerofoil points at spanwise position" $aerofoil_obj $(spanwise_slider.value)
-        pts
+        WingModels.aerofoil($spanwise_val, $aerofoil_obj; n = 100)
     end
-    aerofoil_pts_data = @lift begin
-        if $aerofoil_type == EmpiricalAerofoil && !isnothing($aerofoil_obj)
-            x = $aerofoil_obj.data[:, 1]
-            y1 = $aerofoil_obj.data[:, 2]
-            y2 = $aerofoil_obj.data[:, 3]
-            vcat([Point2f(x, y) for (x, y) in zip(x, y1)], [Point2f(x, y) for (x, y) in zip(x, y2)])
-        else
-            Point2f[]
-        end
-    end
-    scatter!(ax_aerofoil, aerofoil_pts_data)
+    scatter!(ax_aerofoil, @lift(empirical_points($aerofoil_obj)))
     lines!(ax_aerofoil, aerofoil_pts)
-
-    # planform
-    planform_obj = Observable{Any}(nothing)
-    planform_type = Observable{Any}(nothing)
-    planform_params = Observable(Vector{Union{Float64,String,Nothing}}())
-    on(planform_menu.selection) do name
-        handle_selection!(name, PLANFORM_OPTIONS, PLANFORM_PARAMETERS, AVIAN_PLANFORM_PARAMETERS, planform_obj, planform_type, planform_params, gl_planform_controls)
-    end
-    on(planform_params) do params
-        change_parameters!(planform_obj, planform_type, params)
-    end
-    notify(planform_menu.selection)
 
     planform_pts = @lift begin
         isnothing($planform_obj) && return Point2{Float64}[]
-        pts = WingModels.planform($planform_obj; n=100)
-        @debug "generated new planform points" $planform_obj
-        pts
+        WingModels.planform($planform_obj; n = 100)
     end
-    planform_pts_data = @lift begin
-        if $planform_type == EmpiricalPlanform && !isnothing($planform_obj)
-            x = $planform_obj.data[:, 1]
-            y1 = $planform_obj.data[:, 2]
-            y2 = $planform_obj.data[:, 3]
-            vcat([Point2f(x, y) for (x, y) in zip(x, y1)], [Point2f(x, y) for (x, y) in zip(x, y2)])
-        else
-            Point2f[]
-        end
-    end
-    scatter!(ax_planform, planform_pts_data)
+    scatter!(ax_planform, @lift(empirical_points($planform_obj)))
     lines!(ax_planform, planform_pts)
 
+    nchord, nspan = 50, 50
+    wing_conns = stack(get_conns(2 * nchord, nspan); dims = 1)
     wing_pts = @lift begin
-        (isnothing($planform_obj) || isnothing($aerofoil_obj)) && return fill(Point3f(0., 0., 0.), 3)
-        pts = WingModels.wing($aerofoil_obj, $planform_obj; nchord=50, nspan=50)
+        if isnothing($planform_obj) || isnothing($aerofoil_obj)
+            return zeros(Point3f, 2 * nchord * nspan)
+        end
+        WingModels.wing($aerofoil_obj, $planform_obj; nchord, nspan)
     end
-    wing_conns = @lift begin
-        (isnothing($planform_obj) || isnothing($aerofoil_obj)) && return [1 2 3]
-        stack(get_conns(100, 50); dims=1)
+    mesh!(
+        ax_wing,
+        wing_pts,
+        wing_conns;
+        visible = @lift(!isnothing($aerofoil_obj) && !isnothing($planform_obj)),
+    )
+
+    on(aerofoil_pts) do pts
+        !isempty(pts) && autolimits!(ax_aerofoil)
     end
-    mesh!(ax_wing, wing_pts, wing_conns)
-
-    onany(aerofoil_pts, planform_pts, wing_pts) do _, _, _
-        foreach(autolimits!, [ax_aerofoil, ax_planform, ax_wing])
+    on(planform_pts) do pts
+        !isempty(pts) && autolimits!(ax_planform)
+    end
+    on(wing_pts) do _
+        if !isnothing(aerofoil_obj[]) && !isnothing(planform_obj[])
+            autolimits!(ax_wing)
+        end
     end
 
-    # wing properties panel
-    setup_properties(gl_properties, aerofoil_obj, planform_obj)
-
-    # export panel
-    setup_export(gl_export, aerofoil_obj, planform_obj, spanwise_slider.value)
-
-    wait(display(f))
-    return 0
+    return fig
 end
 
+function app()
+    return App() do
+        aerofoil_obj = Observable{Any}(nothing)
+        planform_obj = Observable{Any}(nothing)
+        spanwise_slider = Bonito.Slider(0.0:0.01:1.0; value = 0.0)
 
+        fig = setup_plots(aerofoil_obj, planform_obj, spanwise_slider.value)
 
+        aerofoil_panel = setup_selector(
+            "Aerofoil", AEROFOIL_OPTIONS, AVIAN_AEROFOIL_PARAMETERS, "Flat plate", aerofoil_obj
+        )
+        planform_panel = setup_selector(
+            "Planform", PLANFORM_OPTIONS, AVIAN_PLANFORM_PARAMETERS, "Rectangular", planform_obj
+        )
+
+        span_control = Bonito.Card(
+            Bonito.Row(DOM.span("Span:"), spanwise_slider, DOM.span(spanwise_slider.value))
+        )
+
+        left_col = Bonito.Col(Bonito.Card(fig), span_control)
+
+        right_col = Bonito.Col(
+            Bonito.Grid(aerofoil_panel, planform_panel; columns = "auto auto"),
+            setup_properties(planform_obj),
+            setup_export(aerofoil_obj, planform_obj, spanwise_slider.value),
+        )
+
+        global_stylesheet = Styles(
+            CSS("*", "min-width" => "0 !important", "box-sizing" => "border-box", "background-color" => "#ffffff"),
+            CSS("canvas, input, select, button", "max-width" => "100% !important"),
+            CSS("canvas", "height" => "auto !important"),
+        )
+
+        ui_content = Bonito.Grid(
+            left_col, right_col;
+            columns = "1fr 1fr",
+        )
+
+        return DOM.div(
+            global_stylesheet,
+            ui_content,
+        )
+    end
+end
+
+function @main(args)
+    host = "127.0.0.1"
+    port = 8000
+    server = Bonito.Server(app(), host, port)
+    println("Serving WingModelsBuilder at http://$host:$port")
+    wait(Condition())
+    return 0
+end
 
 end # module WingModelsBuilder
