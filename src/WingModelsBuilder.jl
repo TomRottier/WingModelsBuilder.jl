@@ -288,6 +288,9 @@ function app()
         ui_content = Bonito.Grid(
             left_col, right_col;
             columns = "1fr 1fr",
+            rows = "1fr",
+            height = "100vh",
+            width = "100vw",
         )
 
         return DOM.div(
